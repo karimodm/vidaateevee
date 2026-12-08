@@ -1,0 +1,671 @@
+diff --git a/index.html b/index.html
+index b1c2bec..58dfe35 100644
+--- a/index.html
++++ b/index.html
+@@ -44,6 +44,36 @@
+         );
+       })();
+     </script>
++    <script>
++      (function configureVidaaLaunch() {
++        // Hisense / VIDAA OS browser. Ask for a 1920x1080 CSS canvas so the
++        // UI renders sharp on 1080p/4K panels. Firmwares that ignore the
++        // viewport meta still fit: the layout is sized in vw/vh units.
++        var root = typeof globalThis !== "undefined" ? globalThis : window;
++        if (root.__NUVIO_PLATFORM__) {
++          return;
++        }
++        var search = String((window.location && window.location.search) || "").toLowerCase();
++        var userAgent = String((window.navigator && window.navigator.userAgent) || "").toLowerCase();
++        var isVidaa =
++          search.indexOf("platform=vidaa") !== -1 ||
++          userAgent.indexOf("vidaa") !== -1 ||
++          userAgent.indexOf("hisense") !== -1 ||
++          typeof root.Hisense_GetOSVersion === "function";
++        if (!isVidaa) {
++          return;
++        }
++        root.__NUVIO_PLATFORM__ = "vidaa";
++        document.documentElement.className += " vidaa-tv";
++        var viewport = document.querySelector("meta[name='viewport']");
++        if (viewport) {
++          viewport.setAttribute(
++            "content",
++            "width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
++          );
++        }
++      })();
++    </script>
+     <meta name="apple-mobile-web-app-capable" content="yes" />
+     <title>Nuvio TV</title>
+ 
+diff --git a/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js b/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js
+index 4dfbeac..0df7135 100644
+--- a/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js
++++ b/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js
+@@ -45,6 +45,12 @@ export function createPlayerControllerMethods12() {
+           // MSE support was confirmed.
+           pushCandidate(candidates, "hls.js");
+         }
++        if (Platform.isVidaa() && canPlayNativeHls && !isLivePlayback) {
++          // VIDAA's browser plays HLS through the TV's media pipeline, which
++          // copes with high-bitrate streams better than MSE + hls.js on the
++          // same chip. hls.js stays next in line as the fallback.
++          pushCandidate(candidates, "native-hls");
++        }
+         if (!isTizenRuntime) {
+           // Android opens HLS through HlsMediaSource, which reports manifest
+           // failures directly. Prefer the equivalent hls.js pipeline here; if
+diff --git a/js/data/repository/animeIdResolver.js b/js/data/repository/animeIdResolver.js
+index d331372..d4a3b8e 100644
+--- a/js/data/repository/animeIdResolver.js
++++ b/js/data/repository/animeIdResolver.js
+@@ -35,7 +35,7 @@ function cacheGet(cache, key) {
+ }
+ 
+ function timeoutMs() {
+-  return Platform.isTizen() || Platform.isWebOS() ? 8000 : 3500;
++  return Platform.isTvRuntime() ? 8000 : 3500;
+ }
+ 
+ async function fetchJson(url, options = {}) {
+diff --git a/js/data/repository/skipIntroRepository.js b/js/data/repository/skipIntroRepository.js
+index 5956dcc..c04a6db 100644
+--- a/js/data/repository/skipIntroRepository.js
++++ b/js/data/repository/skipIntroRepository.js
+@@ -240,7 +240,7 @@ export function mergeSkipIntervalsByPriority(providerLists = []) {
+ }
+ 
+ async function fetchJson(url, options = {}) {
+-  const timeoutMs = Platform.isTizen() || Platform.isWebOS() ? 8000 : 3500;
++  const timeoutMs = Platform.isTvRuntime() ? 8000 : 3500;
+   try {
+     return await withRequestTimeout(async (signal) => {
+       const response = await fetch(url, {
+diff --git a/js/platform/adapters/vidaaAdapter.js b/js/platform/adapters/vidaaAdapter.js
+new file mode 100644
+index 0000000..cbac875
+--- /dev/null
++++ b/js/platform/adapters/vidaaAdapter.js
+@@ -0,0 +1,218 @@
++import { isBackEvent, normalizeKeyEvent } from "../sharedKeys.js";
++
++// Hisense / Toshiba / Sharp TVs running VIDAA OS. The app runs in VIDAA's
++// built-in (Opera/Vewd-derived Chromium) browser, launched from a launcher
++// tile. VIDAA exposes a set of global Hisense_* functions instead of a
++// namespaced API, and its remote sends a few non-standard key codes.
++
++// Back is Backspace (8) on VIDAA; 461 / 10009 / 27 cover other remotes and
++// keyboards plugged into the TV.
++const BACK_CODES = [8, 461, 10009, 27];
++
++// Non-standard codes some VIDAA firmwares/remotes send for navigation keys,
++// mapped to the standard codes the rest of the app reads from event.keyCode.
++const KEY_ALIASES = {
++  29460: { keyCode: 38, key: "ArrowUp" },
++  29461: { keyCode: 40, key: "ArrowDown" },
++  29443: { keyCode: 13, key: "Enter" },
++  65376: { keyCode: 13, key: "Enter" },
++  4: { keyCode: 37, key: "ArrowLeft" },
++  5: { keyCode: 39, key: "ArrowRight" }
++};
++
++// Fullscreen is meaningless on VIDAA (the browser is always fullscreen) and
++// requestFullscreen() can crash the browser, so the "F" key is swallowed.
++const F_KEY_CODE = 70;
++
++// How often the focused text field is checked for text the VIDAA on-screen
++// keyboard wrote without firing any DOM event.
++const OSK_POLL_MS = 300;
++
++function callHisense(name, ...args) {
++  try {
++    const fn = globalThis[name];
++    if (typeof fn === "function") {
++      return fn(...args);
++    }
++  } catch (_) {
++    // Hisense_* functions throw on firmwares that don't implement them.
++  }
++  return undefined;
++}
++
++export function isVidaaRuntime() {
++  const userAgent = String(globalThis.navigator?.userAgent || "").toLowerCase();
++  if (userAgent.includes("vidaa") || userAgent.includes("hisense")) {
++    return true;
++  }
++  return typeof globalThis.Hisense_GetOSVersion === "function";
++}
++
++function isEditable(target) {
++  const tagName = String(target?.tagName || "").toUpperCase();
++  return Boolean(target?.isContentEditable || tagName === "INPUT" || tagName === "TEXTAREA");
++}
++
++function makeKeyEvent(original, alias) {
++  const event = new KeyboardEvent(original.type, {
++    key: alias.key,
++    code: alias.key,
++    bubbles: true,
++    cancelable: true,
++    repeat: original.repeat,
++    shiftKey: original.shiftKey,
++    ctrlKey: original.ctrlKey,
++    altKey: original.altKey,
++    metaKey: original.metaKey
++  });
++  // keyCode/which are read-only on synthetic events; most of the app reads
++  // them directly, so define them on the instance.
++  Object.defineProperty(event, "keyCode", { get: () => alias.keyCode });
++  Object.defineProperty(event, "which", { get: () => alias.keyCode });
++  return event;
++}
++
++function installKeyTranslation() {
++  const translate = (event) => {
++    const code = Number(event.keyCode || event.which || 0);
++    if (code === F_KEY_CODE && !isEditable(event.target)) {
++      event.preventDefault();
++      event.stopImmediatePropagation();
++      return;
++    }
++    const alias = KEY_ALIASES[code];
++    if (!alias || event.__nuvioVidaaTranslated) {
++      return;
++    }
++    // 4 and 5 are only remote codes when they aren't typed digits; real
++    // digit keys arrive as 48-57, so no keyboard input is lost here.
++    event.preventDefault();
++    event.stopImmediatePropagation();
++    const translated = makeKeyEvent(event, alias);
++    translated.__nuvioVidaaTranslated = true;
++    (event.target || document).dispatchEvent(translated);
++  };
++  document.addEventListener("keydown", translate, true);
++  document.addEventListener("keyup", translate, true);
++}
++
++// The VIDAA system keyboard sets input.value directly without firing input
++// events on some firmwares, so search and sign-in fields never saw the text.
++function installOnScreenKeyboardFix() {
++  try {
++    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
++    if (descriptor?.set && descriptor?.get) {
++      let dispatching = false;
++      Object.defineProperty(HTMLInputElement.prototype, "value", {
++        configurable: true,
++        enumerable: descriptor.enumerable,
++        get() {
++          return descriptor.get.call(this);
++        },
++        set(next) {
++          const previous = descriptor.get.call(this);
++          descriptor.set.call(this, next);
++          // Only text the app did not write itself: while the field has focus.
++          if (!dispatching && previous !== next && document.activeElement === this) {
++            dispatching = true;
++            try {
++              this.dispatchEvent(new Event("input", { bubbles: true }));
++            } finally {
++              dispatching = false;
++            }
++          }
++        }
++      });
++    }
++  } catch (_) {
++    // Leave the native setter alone if it can't be wrapped.
++  }
++
++  // Keyboards that write natively (bypassing the JS setter) are caught by
++  // polling the focused field.
++  let lastElement = null;
++  let lastValue = "";
++  setInterval(() => {
++    const active = document.activeElement;
++    if (!active || !isEditable(active) || active.isContentEditable) {
++      lastElement = null;
++      return;
++    }
++    const value = String(active.value ?? "");
++    if (active !== lastElement) {
++      lastElement = active;
++      lastValue = value;
++      return;
++    }
++    if (value !== lastValue) {
++      lastValue = value;
++      active.dispatchEvent(new Event("input", { bubbles: true }));
++    }
++  }, OSK_POLL_MS);
++}
++
++let initialized = false;
++
++export const vidaaAdapter = {
++  name: "vidaa",
++
++  init() {
++    if (initialized || typeof document === "undefined") {
++      return;
++    }
++    initialized = true;
++    document.documentElement?.classList?.add("platform-vidaa");
++    installKeyTranslation();
++    installOnScreenKeyboardFix();
++  },
++
++  exitApp() {
++    for (const name of ["Hisense_Exit", "Hisense_CloseApp"]) {
++      if (typeof globalThis[name] === "function") {
++        callHisense(name);
++        return;
++      }
++    }
++    try {
++      globalThis.close?.();
++    } catch (_) {
++      // Ignore: some firmwares block window.close().
++    }
++  },
++
++  isBackEvent(event) {
++    return isBackEvent(event, BACK_CODES);
++  },
++
++  normalizeKey(event) {
++    return normalizeKeyEvent(event, BACK_CODES);
++  },
++
++  getDeviceLabel() {
++    const model = callHisense("Hisense_GetModelName");
++    return model ? `VIDAA TV (${String(model).trim()})` : "VIDAA TV";
++  },
++
++  getCapabilities() {
++    return {
++      hlsJs: Boolean(globalThis.Hls?.isSupported?.()),
++      dashJs: Boolean(globalThis.dashjs?.MediaPlayer),
++      nativeVideo: true,
++      webosAvplay: false,
++      tizenAvplay: false,
++      vidaa: true
++    };
++  },
++
++  prepareVideoElement(videoElement) {
++    if (!videoElement) {
++      return;
++    }
++    // Start buffering as soon as the source is set, and never try to enter
++    // a separate fullscreen video mode.
++    videoElement.preload = "auto";
++    videoElement.playsInline = true;
++    videoElement.setAttribute("playsinline", "");
++    videoElement.setAttribute("webkit-playsinline", "");
++  }
++};
+diff --git a/js/platform/adapters/vidaaAdapter.test.mjs b/js/platform/adapters/vidaaAdapter.test.mjs
+new file mode 100644
+index 0000000..55bc292
+--- /dev/null
++++ b/js/platform/adapters/vidaaAdapter.test.mjs
+@@ -0,0 +1,58 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++globalThis.navigator ??= { userAgent: "" };
++const { vidaaAdapter, isVidaaRuntime } = await import("./vidaaAdapter.js");
++
++function withUserAgent(userAgent, fn) {
++  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
++  Object.defineProperty(globalThis, "navigator", { value: { userAgent }, configurable: true });
++  try {
++    return fn();
++  } finally {
++    if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
++  }
++}
++
++test("VIDAA browsers are recognised from the user agent or the Hisense API", () => {
++  withUserAgent("Mozilla/5.0 (Linux; VIDAA 7.0; Hisense) Chrome/96.0", () => {
++    assert.equal(isVidaaRuntime(), true);
++  });
++  withUserAgent("Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0", () => {
++    assert.equal(isVidaaRuntime(), false);
++    globalThis.Hisense_GetOSVersion = () => "7.0";
++    try {
++      assert.equal(isVidaaRuntime(), true);
++    } finally {
++      delete globalThis.Hisense_GetOSVersion;
++    }
++  });
++});
++
++test("the VIDAA remote's Back (Backspace, 8) is a back event outside text fields", () => {
++  assert.equal(vidaaAdapter.isBackEvent({ keyCode: 8, key: "Backspace", target: null }), true);
++  assert.equal(
++    vidaaAdapter.isBackEvent({ keyCode: 8, key: "Backspace", target: { tagName: "INPUT" } }),
++    false
++  );
++  const normalized = vidaaAdapter.normalizeKey({ keyCode: 8, key: "Backspace", target: null });
++  assert.equal(normalized.isBack, true);
++});
++
++test("arrows and OK normalise to the standard codes", () => {
++  assert.equal(vidaaAdapter.normalizeKey({ keyCode: 40, key: "ArrowDown" }).isArrow, true);
++  assert.equal(vidaaAdapter.normalizeKey({ keyCode: 13, key: "Enter" }).isEnter, true);
++});
++
++test("exit prefers the Hisense exit API", () => {
++  let called = "";
++  globalThis.Hisense_Exit = () => {
++    called = "Hisense_Exit";
++  };
++  try {
++    vidaaAdapter.exitApp();
++    assert.equal(called, "Hisense_Exit");
++  } finally {
++    delete globalThis.Hisense_Exit;
++  }
++});
+diff --git a/js/platform/environment.js b/js/platform/environment.js
+index 22fbfae..8cca3ab 100644
+--- a/js/platform/environment.js
++++ b/js/platform/environment.js
+@@ -13,6 +13,14 @@ export const Environment = {
+     return Platform.isBrowser();
+   },
+ 
++  isVidaa() {
++    return Platform.isVidaa();
++  },
++
++  isTvRuntime() {
++    return Platform.isTvRuntime();
++  },
++
+   isBackEvent(event) {
+     return Platform.isBackEvent(event);
+   },
+diff --git a/js/platform/index.js b/js/platform/index.js
+index 04a1e36..b744083 100644
+--- a/js/platform/index.js
++++ b/js/platform/index.js
+@@ -1,11 +1,13 @@
+ import { browserAdapter } from "./adapters/browserAdapter.js";
+ import { webosAdapter } from "./adapters/webosAdapter.js";
+ import { tizenAdapter } from "./adapters/tizenAdapter.js";
++import { vidaaAdapter, isVidaaRuntime } from "./adapters/vidaaAdapter.js";
+ 
+ const ADAPTERS = {
+   browser: browserAdapter,
+   webos: webosAdapter,
+-  tizen: tizenAdapter
++  tizen: tizenAdapter,
++  vidaa: vidaaAdapter
+ };
+ 
+ let cachedWebOsMajorVersion = null;
+@@ -63,6 +65,9 @@ function detectPlatformName() {
+   if (searchParams.includes("wrapper=tizen")) {
+     return "tizen";
+   }
++  if (searchParams.includes("platform=vidaa")) {
++    return "vidaa";
++  }
+   const userAgent = String(globalThis.navigator?.userAgent || "").toLowerCase();
+   if (globalThis.webOS || globalThis.PalmSystem || globalThis.webOSSystem) {
+     return "webos";
+@@ -81,6 +86,9 @@ function detectPlatformName() {
+   ) {
+     return "tizen";
+   }
++  if (isVidaaRuntime()) {
++    return "vidaa";
++  }
+   return "browser";
+ }
+ 
+@@ -128,6 +136,17 @@ export const Platform = {
+     return this.getName() === "browser";
+   },
+ 
++  isVidaa() {
++    return this.getName() === "vidaa";
++  },
++
++  // Any TV runtime (as opposed to a desktop or phone browser): enables the
++  // TV-sized loading, focus and performance behaviour.
++  isTvRuntime() {
++    const name = this.getName();
++    return name === "webos" || name === "tizen" || name === "vidaa";
++  },
++
+   exitApp() {
+     if (globalThis.document && typeof globalThis.CustomEvent === "function") {
+       const beforeExitEvent = new CustomEvent("nuvio:beforeExitApp", {
+diff --git a/js/platform/tvRuntimePerformance.js b/js/platform/tvRuntimePerformance.js
+index acbc22e..49f797f 100644
+--- a/js/platform/tvRuntimePerformance.js
++++ b/js/platform/tvRuntimePerformance.js
+@@ -129,7 +129,8 @@ export function getTvRuntimePerformanceProfile({ forceRefresh = false } = {}) {
+ 
+   const isWebOS = Platform.isWebOS();
+   const isTizen = Platform.isTizen();
+-  const isTvRuntime = isWebOS || isTizen;
++  const isVidaa = Platform.isVidaa();
++  const isTvRuntime = isWebOS || isTizen || isVidaa;
+   let chromiumMajorVersion = readChromiumMajorVersion();
+   if (!isTvRuntime) {
+     cachedProfile = Object.freeze({
+@@ -178,7 +179,7 @@ export function getTvRuntimePerformanceProfile({ forceRefresh = false } = {}) {
+ 
+   cachedProfile = Object.freeze({
+     isTvRuntime: true,
+-    platform: isWebOS ? "webos" : "tizen",
++    platform: isWebOS ? "webos" : isVidaa ? "vidaa" : "tizen",
+     tvYear,
+     chromiumMajorVersion,
+     tvYearKnown,
+diff --git a/js/platform/tvRuntimePerformance.test.mjs b/js/platform/tvRuntimePerformance.test.mjs
+index dff9177..18d6839 100644
+--- a/js/platform/tvRuntimePerformance.test.mjs
++++ b/js/platform/tvRuntimePerformance.test.mjs
+@@ -10,6 +10,7 @@ function loadProfile(options) {
+ 
+ function loadRuntime({
+   webos = false,
++  vidaa = false,
+   tizenVersion = "",
+   chromium = 0,
+   memory = 0,
+@@ -22,8 +23,9 @@ function loadRuntime({
+   return vm.runInNewContext(`${source}\n;({ getTvRuntimePerformanceProfile, setSessionTvTier })`, {
+     Platform: {
+       isWebOS: () => webos,
+-      isTizen: () => !webos,
+-      getName: () => (webos ? "webos" : "tizen")
++      isTizen: () => !webos && !vidaa,
++      isVidaa: () => vidaa,
++      getName: () => (webos ? "webos" : vidaa ? "vidaa" : "tizen")
+     },
+     TizenCapabilities: { get: () => ({ tizenVersion, chromiumMajorVersion: chromium }) },
+     navigator: { userAgent: `Mozilla/5.0 Chrome/${chromium}.0.0.0 Safari/537.36` },
+@@ -94,3 +96,13 @@ test("the session tier lifts the RAM rule and the stored measurement, never the
+   legacy.setSessionTvTier("full");
+   assert.equal(legacy.getTvRuntimePerformanceProfile().isPerformanceConstrained, true);
+ });
++
++test("VIDAA is a TV runtime and is graded by its Chromium version", () => {
++  const modern = loadProfile({ vidaa: true, chromium: 96, memory: 2 })();
++  assert.equal(modern.isTvRuntime, true);
++  assert.equal(modern.platform, "vidaa");
++  assert.equal(modern.isPerformanceConstrained, false);
++  const legacy = loadProfile({ vidaa: true, chromium: 79, memory: 2 })();
++  assert.equal(legacy.isLegacyTvRuntime, true);
++  assert.equal(legacy.isPerformanceConstrained, true);
++});
+diff --git a/js/ui/screens/home/heroDescriptionAutoScrollRaf.test.mjs b/js/ui/screens/home/heroDescriptionAutoScrollRaf.test.mjs
+index dc72730..734c39f 100644
+--- a/js/ui/screens/home/heroDescriptionAutoScrollRaf.test.mjs
++++ b/js/ui/screens/home/heroDescriptionAutoScrollRaf.test.mjs
+@@ -28,7 +28,7 @@ function setupHome() {
+   const context = vm.createContext({
+     internals: {
+       ScreenUtils: { hide: () => {} },
+-      Platform: { isTizen: () => false, isWebOS: () => false }
++      Platform: { isTizen: () => false, isWebOS: () => false, isTvRuntime: () => false }
+     },
+     ensureHeroMdbListRatings: () => {},
+     registerHomeDomNodes: () => {},
+diff --git a/js/ui/screens/home/homeArtworkRetention.test.mjs b/js/ui/screens/home/homeArtworkRetention.test.mjs
+index fe85e09..e62025f 100644
+--- a/js/ui/screens/home/homeArtworkRetention.test.mjs
++++ b/js/ui/screens/home/homeArtworkRetention.test.mjs
+@@ -59,7 +59,8 @@ function buildScreen({
+       },
+       Platform: {
+         isTizen: () => platform === "tizen",
+-        isWebOS: () => platform === "webos"
++        isWebOS: () => platform === "webos",
++        isTvRuntime: () => platform === "tizen" || platform === "webos" || platform === "vidaa"
+       }
+     },
+     resetHomeArtworkRescaler() {
+diff --git a/js/ui/screens/home/homeScreenMethods-03-is-scroll-animation-active.js b/js/ui/screens/home/homeScreenMethods-03-is-scroll-animation-active.js
+index 77f4add..5da92df 100644
+--- a/js/ui/screens/home/homeScreenMethods-03-is-scroll-animation-active.js
++++ b/js/ui/screens/home/homeScreenMethods-03-is-scroll-animation-active.js
+@@ -201,7 +201,7 @@ export function createHomeScreenMethods03() {
+       // and plays it as soon as it is ready, with no post-expansion wait.
+       // Constrained TVs expand the card without a transition (components-60),
+       // so there is nothing for the trailer to wait for either (#2082).
+-      if (Platform.isWebOS() || Platform.isTizen()) {
++      if (Platform.isTvRuntime()) {
+         return 0;
+       }
+       if (this.isPerformanceConstrained()) {
+@@ -264,7 +264,7 @@ export function createHomeScreenMethods03() {
+       // Modern TV generations still need a bounded first batch. A large
+       // account can expose many catalog rows; resolving all descriptors
+       // together creates one large burst of Home DOM work.
+-      if (Platform.isWebOS() || Platform.isTizen()) {
++      if (Platform.isTvRuntime()) {
+         return Math.min(HOME_INITIAL_CATALOG_LOAD, 6);
+       }
+       return HOME_INITIAL_CATALOG_LOAD;
+@@ -276,7 +276,7 @@ export function createHomeScreenMethods03() {
+       if (Platform.isWebOS() && this.hasCollectionHomeRows()) {
+         return 4;
+       }
+-      if (Platform.isWebOS() || Platform.isTizen()) {
++      if (Platform.isTvRuntime()) {
+         return 8;
+       }
+       return 0;
+diff --git a/js/ui/screens/home/homeScreenMethods-20-mount.js b/js/ui/screens/home/homeScreenMethods-20-mount.js
+index 4ad02be..6c4b5a8 100644
+--- a/js/ui/screens/home/homeScreenMethods-20-mount.js
++++ b/js/ui/screens/home/homeScreenMethods-20-mount.js
+@@ -109,7 +109,7 @@ export function createHomeScreenMethods20() {
+         );
+       }
+       const canResumePreservedTvHome = Boolean(
+-        (Platform.isTizen() || Platform.isWebOS()) &&
++        (Platform.isTvRuntime()) &&
+         isHomeRouteReturn &&
+         this.homeDomPreserved &&
+         this.hasLoadedOnce &&
+diff --git a/js/ui/screens/home/homeScreenMethods-30-cleanup.js b/js/ui/screens/home/homeScreenMethods-30-cleanup.js
+index 62cc083..ce419ba 100644
+--- a/js/ui/screens/home/homeScreenMethods-30-cleanup.js
++++ b/js/ui/screens/home/homeScreenMethods-30-cleanup.js
+@@ -185,7 +185,7 @@ export function createHomeScreenMethods30() {
+       this.cachedModernLandscapePosterMetrics = null;
+       const preserveRenderedTvHome = Boolean(
+         !discardPreservedDom &&
+-        (Platform.isTizen() || Platform.isWebOS()) &&
++        (Platform.isTvRuntime()) &&
+         this.hasLoadedOnce &&
+         Array.isArray(this.rows) &&
+         this.rows.length &&
+diff --git a/js/ui/screens/home/homeScrollAndCleanupLifecycle.test.mjs b/js/ui/screens/home/homeScrollAndCleanupLifecycle.test.mjs
+index 8d74ac2..8d9d52a 100644
+--- a/js/ui/screens/home/homeScrollAndCleanupLifecycle.test.mjs
++++ b/js/ui/screens/home/homeScrollAndCleanupLifecycle.test.mjs
+@@ -180,7 +180,7 @@ test("cleanup clears continueWatchingReleaseTimer + active scroll animations, an
+   const context = vm.createContext({
+     internals: {
+       ScreenUtils: { hide: stub },
+-      Platform: { isTizen: () => false, isWebOS: () => false }
++      Platform: { isTizen: () => false, isWebOS: () => false, isTvRuntime: () => false }
+     },
+     resetHomeArtworkRescaler: () => {
+       resetRescalerCalls += 1;
+diff --git a/package.json b/package.json
+index 09cb322..a82ad27 100644
+--- a/package.json
++++ b/package.json
+@@ -27,6 +27,7 @@
+     "package:tizen:store": "npm run build && node ./scripts/package-tizen.mjs --store",
+     "package:webos": "npm run build && node ./scripts/package-webos.mjs",
+     "package:webos:720": "npm run build && node ./scripts/package-webos.mjs --resolution=1280x720",
++    "package:vidaa": "npm run build && node ./scripts/package-vidaa.mjs",
+     "format": "prettier --write .",
+     "format:check": "prettier --check .",
+     "serve": "node ./scripts/serve.mjs",
+diff --git a/scripts/package-vidaa.mjs b/scripts/package-vidaa.mjs
+new file mode 100644
+index 0000000..d5ef866
+--- /dev/null
++++ b/scripts/package-vidaa.mjs
+@@ -0,0 +1,47 @@
++// Builds a hostable folder for Hisense / VIDAA TVs from dist/.
++//
++// VIDAA has no app package format for third-party web apps: the TV opens a
++// URL from a launcher tile (installed with Sidee or the Vidaa-Edge DNS
++// method). So the output is a plain static site in dist-vidaa/ to upload
++// to any HTTPS static host (or serve on the home network).
++//
++// By default the runtime configuration (nuvio.env.js) is loaded from the
++// official Nuvio deployment, so account sync, TMDB metadata and Trakt use the
++// same settings as the official app and nothing secret lives in this repo.
++// Set NUVIO_VIDAA_ENV_URL to use a different nuvio.env.js, or "local" to keep
++// the one generated from local.properties.
++import { cp, readFile, rm, writeFile } from "node:fs/promises";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const rootDir = path.resolve(__dirname, "..");
++const distDir = path.join(rootDir, "dist");
++const outDir = path.join(rootDir, "dist-vidaa");
++const DEFAULT_ENV_URL = "https://nuviotvsmart.vercel.app/nuvio.env.js";
++
++const envSetting = String(process.env.NUVIO_VIDAA_ENV_URL || DEFAULT_ENV_URL).trim();
++
++await rm(outDir, { recursive: true, force: true });
++await cp(distDir, outDir, { recursive: true });
++
++const indexPath = path.join(outDir, "index.html");
++let html = await readFile(indexPath, "utf8");
++
++if (envSetting !== "local") {
++  const before = html;
++  html = html.replace(/src="nuvio\.env\.js"/, `src="${envSetting}"`);
++  if (html === before) {
++    throw new Error("package-vidaa: could not find the nuvio.env.js script tag in index.html");
++  }
++  await rm(path.join(outDir, "nuvio.env.js"), { force: true });
++}
++
++// Make the platform explicit for hosts that are opened without ?platform=vidaa.
++if (!html.includes("configureVidaaLaunch")) {
++  throw new Error("package-vidaa: index.html is missing the VIDAA launch block");
++}
++
++await writeFile(indexPath, html);
++console.log(`VIDAA build ready in ${path.relative(rootDir, outDir)}/`);
++console.log(`runtime config: ${envSetting === "local" ? "local nuvio.env.js" : envSetting}`);
