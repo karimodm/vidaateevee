@@ -1,8 +1,8 @@
 diff --git a/index.html b/index.html
-index b1c2bec..58dfe35 100644
+index b1c2bec..7d551dd 100644
 --- a/index.html
 +++ b/index.html
-@@ -44,6 +44,36 @@
+@@ -44,6 +44,42 @@
          );
        })();
      </script>
@@ -36,6 +36,12 @@ index b1c2bec..58dfe35 100644
 +        }
 +      })();
 +    </script>
++    <style>
++      /* Keep remote focus on the full-screen player when controls hide, without outlining the picture. */
++      .vidaa-tv #playerUiRoot:focus {
++        outline: none;
++      }
++    </style>
      <meta name="apple-mobile-web-app-capable" content="yes" />
      <title>Nuvio TV</title>
  
