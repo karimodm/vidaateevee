@@ -1,5 +1,5 @@
 diff --git a/index.html b/index.html
-index b1c2bec..7d551dd 100644
+index b1c2bec..1cdab6c 100644
 --- a/index.html
 +++ b/index.html
 @@ -44,6 +44,42 @@
@@ -45,6 +45,15 @@ index b1c2bec..7d551dd 100644
      <meta name="apple-mobile-web-app-capable" content="yes" />
      <title>Nuvio TV</title>
  
+@@ -65,7 +101,7 @@
+ 
+     <script
+       defer
+-      src="app.bundle.js?v=20260531supporters2"
++      src="app.bundle.js?v=vidaa-subtitles-1"
+       onerror="window.NuvioBootGuard && window.NuvioBootGuard.scriptFailed(this.src)"
+     ></script>
+   </body>
 diff --git a/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js b/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js
 index 4dfbeac..0df7135 100644
 --- a/js/core/player/playerControllerMethods-12-get-playback-engine-candidates.js
@@ -62,6 +71,33 @@ index 4dfbeac..0df7135 100644
          if (!isTizenRuntime) {
            // Android opens HLS through HlsMediaSource, which reports manifest
            // failures directly. Prefer the equivalent hls.js pipeline here; if
+diff --git a/js/data/local/deviceLocalPlayerPreferences.js b/js/data/local/deviceLocalPlayerPreferences.js
+index 701c79a..1619aef 100644
+--- a/js/data/local/deviceLocalPlayerPreferences.js
++++ b/js/data/local/deviceLocalPlayerPreferences.js
+@@ -1,3 +1,4 @@
++import { Environment } from "../../platform/environment.js";
+ import { LocalStore } from "../../core/storage/localStore.js";
+ import { DEFAULT_ASPECT_MODE, normalizeAspectMode } from "../../core/player/playerAspect.js";
+ 
+@@ -9,6 +10,17 @@ function readPreferences() {
+ }
+ 
+ export const DeviceLocalPlayerPreferences = {
++  // Older builds stored "native" even though VIDAA ignored the setting.
++  // Keep the workaround local to this TV, independent of other players.
++  getSubtitleRenderMode(fallback) {
++    if (!Environment.isVidaa()) return fallback;
++    return readPreferences().vidaaSubtitleRenderMode === "native" ? "native" : "html";
++  },
++
++  setVidaaSubtitleRenderMode(mode) {
++    LocalStore.set(KEY, { ...readPreferences(), vidaaSubtitleRenderMode: mode });
++  },
++
+   getAspectMode() {
+     return normalizeAspectMode(readPreferences().aspectMode || DEFAULT_ASPECT_MODE);
+   },
 diff --git a/js/data/repository/animeIdResolver.js b/js/data/repository/animeIdResolver.js
 index d331372..d4a3b8e 100644
 --- a/js/data/repository/animeIdResolver.js
@@ -610,6 +646,346 @@ index 8d74ac2..8d9d52a 100644
      },
      resetHomeArtworkRescaler: () => {
        resetRescalerCalls += 1;
+diff --git a/js/ui/screens/player/playerMountStateInitialization.js b/js/ui/screens/player/playerMountStateInitialization.js
+index e7a4776..0691cc4 100644
+--- a/js/ui/screens/player/playerMountStateInitialization.js
++++ b/js/ui/screens/player/playerMountStateInitialization.js
+@@ -296,8 +296,10 @@ export function initializePlayerMountState(params, initialStreamUrl) {
+   this.skipIntroSuppressedUntil = 0;
+   this.lastActionOverlayBottomPx = null;
+   this.subtitleSelectionTimer = null;
+-  this.subtitleSelectionToken = 0;
+-  this.subtitleLoadToken = 0;
++  // This screen is reused. A pending fetch for movie A must never match
++  // the first selection or list request in movie B.
++  this.subtitleSelectionToken = Number(this.subtitleSelectionToken || 0) + 1;
++  this.subtitleLoadToken = Number(this.subtitleLoadToken || 0) + 1;
+   this.subtitleLoading = false;
+   this.embeddedSubtitleLoadToken = 0;
+   this.embeddedSubtitleLoading = false;
+diff --git a/js/ui/screens/player/playerScreenMethods-01-mount.js b/js/ui/screens/player/playerScreenMethods-01-mount.js
+index 4bb693d..dca4f60 100644
+--- a/js/ui/screens/player/playerScreenMethods-01-mount.js
++++ b/js/ui/screens/player/playerScreenMethods-01-mount.js
+@@ -17,6 +17,7 @@ export function createPlayerScreenMethods01() {
+     onWebOsImageProxyReady,
+     streamRepository,
+     PlayerSettingsStore,
++    DeviceLocalPlayerPreferences,
+     Environment,
+     DirectDebridResolver,
+     WebOsEngineFsResolver,
+@@ -178,7 +179,7 @@ export function createPlayerScreenMethods01() {
+ 
+       initializePlayerMountState.call(this, params, initialStreamUrl);
+       const playerSettings = PlayerSettingsStore.get();
+-      this.subtitleRenderMode = normalizeSubtitleRenderMode(playerSettings.subtitleRenderMode);
++      this.subtitleRenderMode = normalizeSubtitleRenderMode(DeviceLocalPlayerPreferences.getSubtitleRenderMode(playerSettings.subtitleRenderMode));
+       this.subtitleDelayMs = SubtitleDelayPreferencesStore.get(this.subtitleDelayPreferenceVideoId);
+       this.subtitleStyleSettings = {
+         ...playerSettings.subtitleStyle,
+diff --git a/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js b/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
+index 2f08870..7c863f8 100644
+--- a/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
++++ b/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
+@@ -33,6 +33,50 @@ export function createPlayerScreenMethods25() {
+         return tracks;
+       }
+     },
++    syncVidaaEmbeddedOverlay() {
++      const track = this.vidaaEmbeddedTrack;
++      if (!track) return;
++      if (!this.getSubtitleCueTrackList().includes(track) || track.mode === "disabled") {
++        this.clearHtmlSubtitleOverlay();
++        return;
++      }
++      // Only take over if the firmware exposes timed text and allows
++      // hidden mode. Native-only or image subtitles need the TV renderer.
++      let cues;
++      try {
++        // A cuechange usually just advances the active cue. Avoid parsing
++        // a whole movie again unless the available cue window changed.
++        const list = track.cues;
++        const count = list?.length || 0;
++        const previous = this.vidaaCueWindow;
++        if (
++          previous && track.mode === "hidden" && count > 0 &&
++          previous.count === count && previous.first === list[0] && previous.last === list[count - 1]
++        ) {
++          return;
++        }
++        cues = this.buildWebOsEmbeddedHtmlSubtitleCues(track);
++        if (!cues.length) {
++          if (this.htmlSubtitleSelectedId === "vidaa-embedded") {
++            this.clearHtmlSubtitleOverlay();
++            track.mode = "showing";
++          }
++          return;
++        }
++        if (track.mode !== "hidden") track.mode = "hidden";
++        if (track.mode !== "hidden") {
++          this.clearHtmlSubtitleOverlay();
++          return;
++        }
++        this.vidaaCueWindow = { count, first: list[0], last: list[count - 1] };
++      } catch (_) {
++        if (track.mode === "showing") this.clearHtmlSubtitleOverlay();
++        return;
++      }
++      this.htmlSubtitleCues = cues;
++      this.htmlSubtitleSelectedId = "vidaa-embedded";
++      this.scheduleHtmlSubtitleOverlayRender();
++    },
+     getSelectedWebOsEmbeddedTextTrack() {
+       if (!Environment.isWebOS() || this.selectedEmbeddedSubtitleTrackIndex < 0) {
+         return null;
+diff --git a/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js b/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
+index e41bdf6..1ebe964 100644
+--- a/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
++++ b/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
+@@ -129,6 +129,11 @@ export function createPlayerScreenMethods26() {
+       return subtitleTextChanged;
+     },
+     refreshSubtitleCueStyles() {
++      if (Environment.isVidaa() && this.selectedAddonSubtitleId && !this.externalTrackNodes.length) {
++        // The TV can auto-select a built-in track after the add-on was chosen.
++        this.disableVidaaSubtitleTracks();
++      }
++      if (this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay();
+       const tracks = this.getSubtitleCueTrackList();
+       if (!tracks.length) {
+         return false;
+@@ -145,6 +150,7 @@ export function createPlayerScreenMethods26() {
+             if (subtitleTextChanged) {
+               this.refreshWebOsEmbeddedSubtitleAfterCueMutation();
+             }
++            if (track === this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay();
+             this.syncWebOsEmbeddedHtmlSubtitleOverlay(track);
+           };
+           try {
+@@ -216,7 +222,18 @@ export function createPlayerScreenMethods26() {
+         } catch (_) {
+           return;
+         }
++        const selection = this.subtitleSelectionToken;
+         restoreTrackMode(() => {
++          if (
++            Environment.isVidaa() &&
++            (selection !== this.subtitleSelectionToken ||
++              track.mode !== "hidden" ||
++              !this.getSubtitleCueTrackList().includes(track) ||
++              this.postPlaySubtitleOutputHidden ||
++              this.vidaaEmbeddedTrack === track)
++          ) {
++            return;
++          }
+           try {
+             track.mode = "showing";
+           } catch (_) {
+diff --git a/js/ui/screens/player/playerScreenMethods-34-play-stream-by-url.js b/js/ui/screens/player/playerScreenMethods-34-play-stream-by-url.js
+index d7f603b..661ae8d 100644
+--- a/js/ui/screens/player/playerScreenMethods-34-play-stream-by-url.js
++++ b/js/ui/screens/player/playerScreenMethods-34-play-stream-by-url.js
+@@ -230,6 +230,14 @@ export function createPlayerScreenMethods34() {
+         this.pendingWebOsAudioSelection = null;
+         this.failedAutomaticAudioFallbackEntryId = "";
+         this.startupTrackPreferenceReady = false;
++        if (Environment.isVidaa()) {
++          this.subtitleSelectionToken = Number(this.subtitleSelectionToken || 0) + 1;
++          this.subtitleLoadToken = Number(this.subtitleLoadToken || 0) + 1;
++          this.subtitleLoading = false;
++          this.subtitles = [];
++          this.disableVidaaSubtitleTracks();
++          this.clearHtmlSubtitleOverlay();
++        }
+         this.clearBitmapSubtitleOverlay({ dispose: true });
+         this.destroyAssSubtitleRenderer();
+         this.clearSubtitleCueStyleBindings();
+diff --git a/js/ui/screens/player/playerScreenMethods-41-build-subtitle-track-signature.js b/js/ui/screens/player/playerScreenMethods-41-build-subtitle-track-signature.js
+index 9a13f4e..e817e09 100644
+--- a/js/ui/screens/player/playerScreenMethods-41-build-subtitle-track-signature.js
++++ b/js/ui/screens/player/playerScreenMethods-41-build-subtitle-track-signature.js
+@@ -339,8 +339,31 @@ export function createPlayerScreenMethods41() {
+       });
+       this.externalSubtitleObjectUrls = [];
+     },
++    disableVidaaSubtitleTracks() {
++      // Retire video captions before removing a track or replacing the
++      // source. Leave metadata, chapter and audio tracks alone.
++      for (const track of this.getSubtitleCueTrackList()) {
++        try {
++          if ((track.kind === "captions" || track.kind === "subtitles") && track.mode !== "disabled") {
++            track.mode = "disabled";
++          }
++        } catch (_) {
++          // A firmware-owned track may be read-only.
++        }
++      }
++    },
+     clearMountedExternalSubtitleTracks() {
+-      this.externalTrackNodes.forEach((node) => node.remove());
++      this.externalTrackNodes.forEach((node) => {
++        if (Environment.isVidaa()) {
++          try {
++            node.default = false;
++            if (node.track) node.track.mode = "disabled";
++          } catch (_) {
++            // Still detach the node if the media pipeline is already gone.
++          }
++        }
++        node.remove();
++      });
+       this.externalTrackNodes = [];
+       // External subtitle selection is being torn down; retire the ASS
+       // renderer so no overlay, instance, or timer outlives the tracks.
+diff --git a/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js b/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
+index 16debe7..8bf2150 100644
+--- a/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
++++ b/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
+@@ -148,6 +148,8 @@ export function createPlayerScreenMethods43() {
+       this.htmlSubtitleRenderedEmpty = true;
+       this.htmlSubtitleActiveCueKey = "";
+       this.htmlSubtitleSelectedId = null;
++      this.vidaaEmbeddedTrack = null;
++      this.vidaaCueWindow = null;
+       this.webOsEmbeddedHtmlSubtitleTrack = null;
+       this.webOsEmbeddedHtmlSubtitleCueCount = 0;
+       this.webOsEmbeddedHtmlSubtitleActivationKey = "";
+diff --git a/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js b/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
+index 8980b6c..b6fb469 100644
+--- a/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
++++ b/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
+@@ -57,6 +57,16 @@ export function createPlayerScreenMethods47() {
+       } else {
+         this.selectedEmbeddedSubtitleTrackIndex = -1;
+         this.selectedSubtitleTrackIndex = textTracks.findIndex((track) => track?.mode && track.mode !== "disabled");
++        // A default track may already be playing before any menu selection.
++        if (
++          internals.Environment.isVidaa() && this.subtitleRenderMode === "html" && !this.vidaaEmbeddedTrack &&
++          !this.selectedAddonSubtitleId && !this.selectedManifestSubtitleTrackId && !this.postPlaySubtitleOutputHidden
++        ) {
++          const track = textTracks[this.selectedSubtitleTrackIndex];
++          if (track?.mode === "showing" && (track.kind === "subtitles" || track.kind === "captions")) {
++            this.vidaaEmbeddedTrack = track;
++          }
++        }
+       }
+ 
+       if (avplayAudioTracks.length) {
+diff --git a/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js b/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
+index 6da7629..314e0b9 100644
+--- a/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
++++ b/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
+@@ -261,6 +261,12 @@ export function createPlayerScreenMethods54() {
+       if (appliedByController) {
+         this.selectedAddonSubtitleId = null;
+         this.selectedSubtitleTrackIndex = targetIndex;
++        if (Environment.isVidaa() && this.subtitleRenderMode === "html" && targetIndex >= 0) {
++          const track = textTracks[targetIndex];
++          if (track?.kind === "subtitles" || track?.kind === "captions") {
++            this.vidaaEmbeddedTrack = track;
++          }
++        }
+         this.selectedEmbeddedSubtitleTrackIndex = -1;
+         this.resetSubtitleDelayAfterSelectionChange(previousSubtitleSelectionKey);
+         this.invalidateTrackDialogCaches();
+diff --git a/js/ui/screens/player/playerScreenMethods-55-apply-fallback-addon-subtitle.js b/js/ui/screens/player/playerScreenMethods-55-apply-fallback-addon-subtitle.js
+index 8f00e49..6f872a2 100644
+--- a/js/ui/screens/player/playerScreenMethods-55-apply-fallback-addon-subtitle.js
++++ b/js/ui/screens/player/playerScreenMethods-55-apply-fallback-addon-subtitle.js
+@@ -150,6 +150,31 @@ export function createPlayerScreenMethods55() {
+       if (!isCurrentSelection()) {
+         return;
+       }
++      // Like the other TV adapters, keep readable add-on text out of
++      // the native video layer. Reuse the same download and HTML cue clock.
++      if (Environment.isVidaa() && this.subtitleRenderMode === "html" && (assFallbackVtt || rawBody?.body)) {
++        const body = assFallbackVtt || rawBody.body;
++        let cues;
++        try {
++          cues = this.parseSubtitleCues(body);
++        } catch (_) {
++          // Keep the original text-track fallback for unsupported formats.
++        }
++        if (cues?.length) {
++          this.disableVidaaSubtitleTracks();
++          this.clearHtmlSubtitleOverlay();
++          this.htmlSubtitleCues = cues;
++          this.htmlSubtitleSelectedId = subtitleId;
++          this.selectedAddonSubtitleId = subtitleId;
++          this.selectedSubtitleTrackIndex = -1;
++          this.setAddonSubtitleAutoSyncSource({ subtitle, subtitleId, cues, rawBody: body });
++          this.scheduleHtmlSubtitleOverlayRender();
++          this.invalidateTrackDialogCaches();
++          this.renderControlButtons();
++          this.renderSubtitleDialog();
++          return;
++        }
++      }
+       let resolvedSubtitleUrl = "";
+       if (detectedAss) {
+         if (!assFallbackVtt) {
+diff --git a/js/ui/screens/player/playerScreenMethods-73-cleanup.js b/js/ui/screens/player/playerScreenMethods-73-cleanup.js
+index ee730c0..fdaf930 100644
+--- a/js/ui/screens/player/playerScreenMethods-73-cleanup.js
++++ b/js/ui/screens/player/playerScreenMethods-73-cleanup.js
+@@ -213,6 +213,9 @@ export function createPlayerScreenMethods73() {
+         // above threw, so the user is never left stuck in the player with the
+         // video still playing (seen on Samsung Tizen when the EngineFS release
+         // throws during cleanup and aborts the route navigation).
++        try {
++          if (internals.Environment.isVidaa()) this.disableVidaaSubtitleTracks();
++        } catch (_) {}
+         try {
+           PlayerController.clearHdrDimPaintPending?.();
+           PlayerController.stop();
+diff --git a/js/ui/screens/settings/settingsScreenPlaybackActions-02.js b/js/ui/screens/settings/settingsScreenPlaybackActions-02.js
+index a026ef8..307e406 100644
+--- a/js/ui/screens/settings/settingsScreenPlaybackActions-02.js
++++ b/js/ui/screens/settings/settingsScreenPlaybackActions-02.js
+@@ -1,4 +1,6 @@
+ /* eslint-disable no-unused-vars */
++import { Environment } from "../../../platform/environment.js";
++import { DeviceLocalPlayerPreferences } from "../../../data/local/deviceLocalPlayerPreferences.js";
+ import * as internals from "./settingsScreenContext.js";
+ import { AUTO_SYNC_TOLERANCE_OPTIONS_MS } from "../../../core/player/subtitleAutoSyncEngine.js";
+ import { normalizeHdrBrightness } from "../../../core/player/hdrSubtitleStyle.js";
+@@ -165,10 +167,14 @@ export function registerPlaybackActionsPart02(model) {
+         { id: "native", labelKey: "common.native" },
+         { id: "html", labelKey: "common.htmlOverlay" }
+       ],
+-      selectedId: String(PlayerSettingsStore.get().subtitleRenderMode || "native").toLowerCase(),
++      selectedId: String(DeviceLocalPlayerPreferences.getSubtitleRenderMode(PlayerSettingsStore.get().subtitleRenderMode) || "native").toLowerCase(),
+       returnFocusKey: "playback:renderMode",
+       onSelect: (option) => {
+-        PlayerSettingsStore.set({ subtitleRenderMode: option.id });
++        if (Environment.isVidaa()) {
++          DeviceLocalPlayerPreferences.setVidaaSubtitleRenderMode(option.id);
++        } else {
++          PlayerSettingsStore.set({ subtitleRenderMode: option.id });
++        }
+       }
+     });
+   });
+diff --git a/js/ui/screens/settings/settingsScreenPlaybackMarkup-04-subtitles.js b/js/ui/screens/settings/settingsScreenPlaybackMarkup-04-subtitles.js
+index 7285134..786b3e9 100644
+--- a/js/ui/screens/settings/settingsScreenPlaybackMarkup-04-subtitles.js
++++ b/js/ui/screens/settings/settingsScreenPlaybackMarkup-04-subtitles.js
+@@ -1,4 +1,5 @@
+ /* eslint-disable no-unused-vars */
++import { DeviceLocalPlayerPreferences } from "../../../data/local/deviceLocalPlayerPreferences.js";
+ import * as internals from "./settingsScreenContext.js";
+ 
+ export function renderPlaybackSubtitleBody(model) {
+@@ -147,7 +148,7 @@ export function renderPlaybackSubtitleBody(model) {
+               focusKey: "playback:renderMode",
+               title: t("settings.playback.renderMode.title"),
+               subtitle: t("settings.playback.renderMode.subtitle"),
+-              value: renderModeLabel(model.player.subtitleRenderMode)
++              value: renderModeLabel(DeviceLocalPlayerPreferences.getSubtitleRenderMode(model.player.subtitleRenderMode))
+             })}
+           </div>
+         `;
 diff --git a/package.json b/package.json
 index 09cb322..a82ad27 100644
 --- a/package.json
