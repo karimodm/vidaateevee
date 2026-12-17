@@ -1,5 +1,5 @@
 diff --git a/index.html b/index.html
-index b1c2bec..1cdab6c 100644
+index b1c2bec..0270eeb 100644
 --- a/index.html
 +++ b/index.html
 @@ -44,6 +44,42 @@
@@ -50,7 +50,7 @@ index b1c2bec..1cdab6c 100644
      <script
        defer
 -      src="app.bundle.js?v=20260531supporters2"
-+      src="app.bundle.js?v=vidaa-subtitles-1"
++      src="app.bundle.js?v=vidaa-embedded-2"
        onerror="window.NuvioBootGuard && window.NuvioBootGuard.scriptFailed(this.src)"
      ></script>
    </body>
@@ -71,6 +71,28 @@ index 4dfbeac..0df7135 100644
          if (!isTizenRuntime) {
            // Android opens HLS through HlsMediaSource, which reports manifest
            // failures directly. Prefer the equivalent hls.js pipeline here; if
+diff --git a/js/core/player/playerControllerMethods-15-set-playback-rate.js b/js/core/player/playerControllerMethods-15-set-playback-rate.js
+index 599790b..f7ee601 100644
+--- a/js/core/player/playerControllerMethods-15-set-playback-rate.js
++++ b/js/core/player/playerControllerMethods-15-set-playback-rate.js
+@@ -158,7 +158,7 @@ export function createPlayerControllerMethods15() {
+         applySelection
+       });
+     },
+-    setNativeTextTrack(index) {
++    setNativeTextTrack(index, { hidden = false } = {}) {
+       if (!this.video) {
+         return false;
+       }
+@@ -222,7 +222,7 @@ export function createPlayerControllerMethods15() {
+ 
+       tracks.forEach((track, trackIndex) => {
+         try {
+-          track.mode = targetIndex >= 0 && trackIndex === targetIndex ? "showing" : "disabled";
++          track.mode = targetIndex >= 0 && trackIndex === targetIndex ? (hidden ? "hidden" : "showing") : "disabled";
+         } catch (_) {
+           // Best effort.
+         }
 diff --git a/js/data/local/deviceLocalPlayerPreferences.js b/js/data/local/deviceLocalPlayerPreferences.js
 index 701c79a..1619aef 100644
 --- a/js/data/local/deviceLocalPlayerPreferences.js
@@ -111,6 +133,18 @@ index d331372..d4a3b8e 100644
  }
  
  async function fetchJson(url, options = {}) {
+diff --git a/js/data/repository/mp4Chapters.js b/js/data/repository/mp4Chapters.js
+index 2ba6883..ac6c8f1 100644
+--- a/js/data/repository/mp4Chapters.js
++++ b/js/data/repository/mp4Chapters.js
+@@ -491,3 +491,7 @@ export async function fetchMp4Chapters(url, headers = {}) {
+     return parseMp4MoovChapters(moov, { readSample });
+   });
+ }
++
++// Shared with the VIDAA timed-text reader. The chapter-specific sample
++// limit does not apply to a movie's subtitle sample table.
++export { parseStts, parseStsc, parseStsz, parseChunkOffsets, mediaTimescale, u16, u32 };
 diff --git a/js/data/repository/skipIntroRepository.js b/js/data/repository/skipIntroRepository.js
 index 5956dcc..c04a6db 100644
 --- a/js/data/repository/skipIntroRepository.js
@@ -124,6 +158,302 @@ index 5956dcc..c04a6db 100644
    try {
      return await withRequestTimeout(async (signal) => {
        const response = await fetch(url, {
+diff --git a/js/data/repository/vidaaTimedText.js b/js/data/repository/vidaaTimedText.js
+new file mode 100644
+index 0000000..8d1e789
+--- /dev/null
++++ b/js/data/repository/vidaaTimedText.js
+@@ -0,0 +1,290 @@
++// Indexed subtitles only. Never fetch the video sequentially or pass its URL
++// to a third party. An unsupported layout hands control back to the player.
++import { readElement, children, parseMatroskaTracks } from "./matroskaTrackMetadata.js";
++import { matroskaChapterLayout, matroskaSeekHeadPositions } from "./matroskaChapters.js";
++import {
++  readBox,
++  childBoxes,
++  parseStts,
++  parseStsc,
++  parseStsz,
++  parseChunkOffsets,
++  mediaTimescale,
++  u16,
++  u32
++} from "./mp4Chapters.js";
++import { fetchRange, runRangeProbe } from "./rangeProbe.js";
++
++const MAX_INDEX = 8 * 1024 * 1024;
++const MAX_SAMPLE = 65536;
++const MAX_CUES = 25000;
++function check(ok) {
++  if (!ok) throw new Error("Unsupported subtitle index");
++}
++function decode(bytes) {
++  return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\0+$/, "").trim();
++}
++
++function select(tracks, target) {
++  const language = target.language;
++  const matches = tracks.filter((t) => language && target.normalize(t.language) === language);
++  const byOrder = tracks[target.ordinal];
++  if (matches.length === 1) return matches[0];
++  if (matches.length > 1) {
++    const named = matches.filter((t) => t.name && t.name === target.label);
++    if (named.length === 1) return named[0];
++    check(tracks.length === target.count && matches.includes(byOrder));
++    return byOrder;
++  }
++  check(
++    tracks.length === target.count && byOrder && (!language || !target.normalize(byOrder.language))
++  );
++  return byOrder;
++}
++
++function integer(b, elements, id, fallback = null) {
++  const item = elements.find((e) => e.id === id);
++  if (!item) return fallback;
++  check(item.end - item.start <= 8);
++  let value = 0;
++  for (let i = item.start; i < item.end; i++) value = value * 256 + b[i];
++  check(Number.isSafeInteger(value));
++  return value;
++}
++const fields = (b, e) => children(b, e.start, e.end);
++
++async function mkvIndex(head, read, target) {
++  const layout = matroskaChapterLayout(head);
++  check(layout && layout.seekHeadPosition != null);
++  const base = layout.segmentDataStart;
++  const positions = matroskaSeekHeadPositions(head.subarray(layout.seekHeadPosition));
++  async function section(id, limit) {
++    const offset = base + positions.get(id);
++    check(Number.isSafeInteger(offset));
++    let bytes = await read(offset, Math.min(limit, 4096));
++    const e = readElement(bytes, 0, bytes.length);
++    check(e.id === id && e.end <= limit);
++    if (e.end > bytes.length) bytes = await read(offset, e.end);
++    check(bytes.length >= e.end);
++    return bytes.subarray(0, e.end);
++  }
++  const tracks = await section(0x1654ae6b, 1024 * 1024);
++  const track = select(
++    parseMatroskaTracks(tracks).filter((t) => t.type === "subtitle"),
++    target
++  );
++  check(/^(S_TEXT\/(UTF8|ASS|SSA|WEBVTT)|D_WEBVTT\/SUBTITLES)$/i.test(track.codec));
++  const entry = fields(tracks, readElement(tracks, 0, tracks.length)).find(
++    (e) => e.id === 0xae && integer(tracks, fields(tracks, e), 0xd7) === track.id
++  );
++  check(entry && !fields(tracks, entry).some((e) => e.id === 0x6d80));
++  const info = await section(0x1549a966, 65536);
++  const scale =
++    integer(info, fields(info, readElement(info, 0, info.length)), 0x2ad7b1, 1000000) / 1e9;
++  check(scale > 0);
++  const b = await section(0x1c53bb6b, MAX_INDEX);
++  const entries = [];
++  const root = readElement(b, 0, b.length);
++  for (let i = root.start; i < root.end;) {
++    const point = readElement(b, i, root.end);
++    check(point.end <= root.end);
++    i = point.end;
++    if (point.id !== 0xbb) continue;
++    const items = fields(b, point);
++    const time = integer(b, items, 0xb3);
++    for (const pos of items.filter((e) => e.id === 0xb7)) {
++      const row = fields(b, pos);
++      if (integer(b, row, 0xf7) !== track.id) continue;
++      const cluster = integer(b, row, 0xf1);
++      const relative = integer(b, row, 0xf0);
++      check(time != null && relative != null && cluster != null && entries.length < MAX_CUES);
++      entries.push({
++        start: time * scale,
++        cluster: base + cluster,
++        relative,
++        duration: integer(b, row, 0xb2)
++      });
++    }
++  }
++  const clusters = new Map();
++  async function load(sample, range) {
++    if (!clusters.has(sample.cluster)) {
++      const h = await range(sample.cluster, 16);
++      const cluster = readElement(h, 0, h.length);
++      check(cluster.id === 0x1f43b675);
++      clusters.set(sample.cluster, sample.cluster + cluster.start);
++    }
++    const offset = clusters.get(sample.cluster) + sample.relative;
++    let data = await range(offset, 1024);
++    const group = readElement(data, 0, data.length);
++    check(group.end <= MAX_SAMPLE);
++    if (group.end > data.length) data = await range(offset, group.end);
++    check(data.length >= group.end);
++    const parts = group.id === 0xa0 ? fields(data, group) : [];
++    const block = group.id === 0xa3 ? group : parts.find((e) => e.id === 0xa1);
++    check(block);
++    let at = block.start;
++    const first = data[at++];
++    check(first);
++    let mask = 128;
++    while (!(first & mask)) mask >>= 1;
++    let number = first & (mask - 1);
++    for (let n = mask; n < 128; n *= 2) number = number * 256 + data[at++];
++    check(number === track.id && at + 3 <= block.end && !(data[at + 2] & 6));
++    let text = decode(data.subarray(at + 3, block.end));
++    if (/\/(ASS|SSA)$/i.test(track.codec)) text = text.replace(/^(?:[^,]*,){8}/, "");
++    if (track.codec.startsWith("D_WEBVTT/")) text = text.split("\n").slice(2).join("\n");
++    const duration = integer(data, parts, 0x9b, sample.duration);
++    return { start: sample.start, end: sample.start + (duration > 0 ? duration * scale : 2), text };
++  }
++  return { entries, load };
++}
++
++async function mp4Index(read, target) {
++  let b;
++  let offset = 0;
++  for (let i = 0; i < 16; i++) {
++    const box = readBox(await read(offset, 16));
++    check(box && box.size > 0);
++    if (box.type === "moov") {
++      check(box.size <= MAX_INDEX);
++      b = await read(offset, box.size);
++      check(b.length === box.size);
++      break;
++    }
++    offset += box.size;
++  }
++  check(b);
++  const box = (parent, type) =>
++    parent && childBoxes(b, parent.dataStart, parent.end).find((x) => x.type === type);
++  const moov = readBox(b);
++  const tracks = [];
++  for (const trak of childBoxes(b, moov.dataStart, moov.end).filter((x) => x.type === "trak")) {
++    const mdia = box(trak, "mdia");
++    const stbl = box(box(mdia, "minf"), "stbl");
++    const stsd = box(stbl, "stsd");
++    if (!stsd) continue;
++    const codec = readBox(b, stsd.dataStart + 8)?.type;
++    if (!["tx3g", "wvtt", "stpp"].includes(codec)) continue;
++    const mdhd = box(mdia, "mdhd").dataStart;
++    const lang = u16(b, mdhd + (b[mdhd] === 1 ? 32 : 20));
++    const language = String.fromCharCode(...[10, 5, 0].map((n) => 96 + ((lang >> n) & 31)));
++    tracks.push({ language, trak, stbl, codec });
++  }
++  const { trak, stbl, codec } = select(tracks, target);
++  const scale = mediaTimescale(b, trak);
++  check(scale && codec !== "stpp" && !box(stbl, "ctts"));
++  const edit = box(box(trak, "edts"), "elst");
++  let time = 0;
++  if (edit) {
++    const e = edit.dataStart;
++    check(b[e] === 0 && u32(b, e + 4) === 1 && u32(b, e + 12) < 0x80000000);
++    time = -u32(b, e + 12);
++  }
++  const sizes = parseStsz(b, box(stbl, "stsz"));
++  const chunks = parseChunkOffsets(b, box(stbl, "stco") || box(stbl, "co64"));
++  const mapping = parseStsc(b, box(stbl, "stsc"));
++  const times = parseStts(b, box(stbl, "stts"));
++  check(sizes.length <= MAX_CUES * 2 && mapping[0]?.firstChunk === 1 && times.length);
++  const entries = [];
++  let row = 0,
++    seq = 0,
++    used = 0,
++    n = 0;
++  for (let i = 0; i < chunks.length; i++) {
++    while (mapping[row + 1]?.firstChunk <= i + 1) row++;
++    let at = chunks[i];
++    for (let j = 0; j < mapping[row].samplesPerChunk; j++) {
++      check(n < sizes.length);
++      while (times[seq] && used >= times[seq].sampleCount) {
++        seq++;
++        used = 0;
++      }
++      check(times[seq]);
++      const size = sizes[n++];
++      const duration = times[seq].delta;
++      used++;
++      check(size <= MAX_SAMPLE);
++      if (size > 2 && duration > 0)
++        entries.push({ start: time / scale, end: (time + duration) / scale, at, size });
++      time += duration;
++      at += size;
++    }
++  }
++  check(n === sizes.length);
++  async function load(s, range) {
++    const data = await range(s.at, s.size);
++    check(data.length === s.size);
++    if (codec === "tx3g") {
++      const len = u16(data, 0);
++      check(len + 2 <= s.size);
++      return { ...s, text: decode(data.subarray(2, len + 2)) };
++    }
++    const lines = [];
++    for (const v of childBoxes(data, 0).filter((x) => x.type === "vttc")) {
++      const payl = childBoxes(data, v.dataStart, v.end).find((x) => x.type === "payl");
++      if (payl) lines.push(decode(data.subarray(payl.dataStart, payl.end)));
++    }
++    return { ...s, text: lines.join("\n") };
++  }
++  return { entries, load };
++}
++
++export async function openVidaaTimedText(url, target, current) {
++  if (!/^https?:\/\//i.test(url)) return null;
++  let head;
++  function rangeReader(probe) {
++    return async (start, size) => {
++      check(
++        current() && Number.isSafeInteger(start) && start >= 0 && size > 0 && size <= MAX_INDEX
++      );
++      if (head && start + size <= head.length) return head.subarray(start, start + size);
++      const bytes = await fetchRange(url, {}, start, size, probe, { partialOnly: true });
++      check(current() && bytes?.length);
++      return bytes;
++    };
++  }
++  const index = await runRangeProbe(5500, async (probe) => {
++    const read = rangeReader(probe);
++    head = await read(0, 65536);
++    if (head[0] === 0x1a) return mkvIndex(head, read, target);
++    if (readBox(head)?.type === "ftyp") return mp4Index(read, target);
++    return null;
++  });
++  if (!index?.entries?.length || !current()) return null;
++  const { entries, load } = index;
++  entries.sort((a, b) => a.start - b.start);
++  const cache = new Map();
++  return async (seconds) => {
++    let lo = 0,
++      hi = entries.length;
++    while (lo < hi) {
++      const mid = (lo + hi) >> 1;
++      if (entries[mid].start <= seconds) lo = mid + 1;
++      else hi = mid;
++    }
++    const start = Math.max(0, lo - 1);
++    const batch = entries.slice(start, start + 9).filter((s, i) => i < 2 || s.start < seconds + 20);
++    const result = await runRangeProbe(5500, async (probe) => {
++      const read = rangeReader(probe);
++      const cues = [];
++      for (const sample of batch) {
++        check(current());
++        if (!cache.has(sample)) {
++          const cue = await load(sample, read);
++          if (cache.size >= 64) cache.delete(cache.keys().next().value);
++          cache.set(sample, cue);
++        }
++        cues.push(cache.get(sample));
++      }
++      return {
++        cues,
++        until:
++          batch[batch.length - 1] === entries[entries.length - 1]
++            ? Infinity
++            : batch[batch.length - 1].start
++      };
++    });
++    return result?.cues ? result : null;
++  };
++}
 diff --git a/js/platform/adapters/vidaaAdapter.js b/js/platform/adapters/vidaaAdapter.js
 new file mode 100644
 index 0000000..cbac875
@@ -647,10 +977,20 @@ index 8d74ac2..8d9d52a 100644
      resetHomeArtworkRescaler: () => {
        resetRescalerCalls += 1;
 diff --git a/js/ui/screens/player/playerMountStateInitialization.js b/js/ui/screens/player/playerMountStateInitialization.js
-index e7a4776..0691cc4 100644
+index e7a4776..c0ec4a9 100644
 --- a/js/ui/screens/player/playerMountStateInitialization.js
 +++ b/js/ui/screens/player/playerMountStateInitialization.js
-@@ -296,8 +296,10 @@ export function initializePlayerMountState(params, initialStreamUrl) {
+@@ -91,6 +91,9 @@ export function initializePlayerMountState(params, initialStreamUrl) {
+   this.avPlaySubtitleOverlayTimer = null;
+   this.htmlSubtitleActiveCueKey = "";
+   this.htmlSubtitleSelectedId = null;
++  this.vidaaOverlay = null;
++  this.vidaaEmbeddedTrack = null;
++  this.vidaaNativeFallback = null;
+   this.webOsEmbeddedHtmlSubtitleTrack = null;
+   this.webOsEmbeddedHtmlSubtitleCueCount = 0;
+   this.webOsEmbeddedHtmlSubtitleActivationKey = "";
+@@ -296,8 +299,10 @@ export function initializePlayerMountState(params, initialStreamUrl) {
    this.skipIntroSuppressedUntil = 0;
    this.lastActionOverlayBottomPx = null;
    this.subtitleSelectionTimer = null;
@@ -685,65 +1025,38 @@ index 4bb693d..dca4f60 100644
        this.subtitleStyleSettings = {
          ...playerSettings.subtitleStyle,
 diff --git a/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js b/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
-index 2f08870..7c863f8 100644
+index 2f08870..eb9521a 100644
 --- a/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
 +++ b/js/ui/screens/player/playerScreenMethods-25-get-subtitle-cue-track-list.js
-@@ -33,6 +33,50 @@ export function createPlayerScreenMethods25() {
+@@ -1,3 +1,4 @@
++import { syncVidaaEmbedded } from "./vidaaEmbeddedOverlay.js";
+ /* eslint-disable no-unused-vars */
+ import * as internals from "./playerScreenContext.js";
+ 
+@@ -33,6 +34,9 @@ export function createPlayerScreenMethods25() {
          return tracks;
        }
      },
-+    syncVidaaEmbeddedOverlay() {
-+      const track = this.vidaaEmbeddedTrack;
-+      if (!track) return;
-+      if (!this.getSubtitleCueTrackList().includes(track) || track.mode === "disabled") {
-+        this.clearHtmlSubtitleOverlay();
-+        return;
-+      }
-+      // Only take over if the firmware exposes timed text and allows
-+      // hidden mode. Native-only or image subtitles need the TV renderer.
-+      let cues;
-+      try {
-+        // A cuechange usually just advances the active cue. Avoid parsing
-+        // a whole movie again unless the available cue window changed.
-+        const list = track.cues;
-+        const count = list?.length || 0;
-+        const previous = this.vidaaCueWindow;
-+        if (
-+          previous && track.mode === "hidden" && count > 0 &&
-+          previous.count === count && previous.first === list[0] && previous.last === list[count - 1]
-+        ) {
-+          return;
-+        }
-+        cues = this.buildWebOsEmbeddedHtmlSubtitleCues(track);
-+        if (!cues.length) {
-+          if (this.htmlSubtitleSelectedId === "vidaa-embedded") {
-+            this.clearHtmlSubtitleOverlay();
-+            track.mode = "showing";
-+          }
-+          return;
-+        }
-+        if (track.mode !== "hidden") track.mode = "hidden";
-+        if (track.mode !== "hidden") {
-+          this.clearHtmlSubtitleOverlay();
-+          return;
-+        }
-+        this.vidaaCueWindow = { count, first: list[0], last: list[count - 1] };
-+      } catch (_) {
-+        if (track.mode === "showing") this.clearHtmlSubtitleOverlay();
-+        return;
-+      }
-+      this.htmlSubtitleCues = cues;
-+      this.htmlSubtitleSelectedId = "vidaa-embedded";
-+      this.scheduleHtmlSubtitleOverlayRender();
++    syncVidaaEmbeddedOverlay(force = false) {
++      syncVidaaEmbedded(this, force);
 +    },
      getSelectedWebOsEmbeddedTextTrack() {
        if (!Environment.isWebOS() || this.selectedEmbeddedSubtitleTrackIndex < 0) {
          return null;
 diff --git a/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js b/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
-index e41bdf6..1ebe964 100644
+index e41bdf6..d846504 100644
 --- a/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
 +++ b/js/ui/screens/player/playerScreenMethods-26-copy-subtitle-cue-presentation.js
-@@ -129,6 +129,11 @@ export function createPlayerScreenMethods26() {
+@@ -108,6 +108,8 @@ export function createPlayerScreenMethods26() {
+       return changed;
+     },
+     syncSubtitleCueStylesForTrack(track) {
++      // The HTML clock applies delay and placement. Leave the firmware's cues untouched.
++      if (track && track === this.vidaaEmbeddedTrack) return false;
+       if (!track) {
+         return false;
+       }
+@@ -129,6 +131,11 @@ export function createPlayerScreenMethods26() {
        return subtitleTextChanged;
      },
      refreshSubtitleCueStyles() {
@@ -755,15 +1068,15 @@ index e41bdf6..1ebe964 100644
        const tracks = this.getSubtitleCueTrackList();
        if (!tracks.length) {
          return false;
-@@ -145,6 +150,7 @@ export function createPlayerScreenMethods26() {
+@@ -145,6 +152,7 @@ export function createPlayerScreenMethods26() {
              if (subtitleTextChanged) {
                this.refreshWebOsEmbeddedSubtitleAfterCueMutation();
              }
-+            if (track === this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay();
++            if (track === this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay(true);
              this.syncWebOsEmbeddedHtmlSubtitleOverlay(track);
            };
            try {
-@@ -216,7 +222,18 @@ export function createPlayerScreenMethods26() {
+@@ -216,7 +224,18 @@ export function createPlayerScreenMethods26() {
          } catch (_) {
            return;
          }
@@ -839,33 +1152,38 @@ index 9a13f4e..e817e09 100644
        // External subtitle selection is being torn down; retire the ASS
        // renderer so no overlay, instance, or timer outlives the tracks.
 diff --git a/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js b/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
-index 16debe7..8bf2150 100644
+index 16debe7..0047402 100644
 --- a/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
 +++ b/js/ui/screens/player/playerScreenMethods-43-get-ass-subtitle-container.js
-@@ -148,6 +148,8 @@ export function createPlayerScreenMethods43() {
+@@ -148,6 +148,9 @@ export function createPlayerScreenMethods43() {
        this.htmlSubtitleRenderedEmpty = true;
        this.htmlSubtitleActiveCueKey = "";
        this.htmlSubtitleSelectedId = null;
 +      this.vidaaEmbeddedTrack = null;
-+      this.vidaaCueWindow = null;
++      this.vidaaOverlay = null;
++      this.vidaaNativeFallback = null;
        this.webOsEmbeddedHtmlSubtitleTrack = null;
        this.webOsEmbeddedHtmlSubtitleCueCount = 0;
        this.webOsEmbeddedHtmlSubtitleActivationKey = "";
 diff --git a/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js b/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
-index 8980b6c..b6fb469 100644
+index 8980b6c..5601197 100644
 --- a/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
 +++ b/js/ui/screens/player/playerScreenMethods-47-sync-track-state.js
-@@ -57,6 +57,16 @@ export function createPlayerScreenMethods47() {
+@@ -57,6 +57,20 @@ export function createPlayerScreenMethods47() {
        } else {
          this.selectedEmbeddedSubtitleTrackIndex = -1;
          this.selectedSubtitleTrackIndex = textTracks.findIndex((track) => track?.mode && track.mode !== "disabled");
++        // A file-backed track is deliberately disabled in the TV layer.
++        if (this.vidaaEmbeddedTrack && textTracks.includes(this.vidaaEmbeddedTrack)) {
++          this.selectedSubtitleTrackIndex = textTracks.indexOf(this.vidaaEmbeddedTrack);
++        }
 +        // A default track may already be playing before any menu selection.
 +        if (
 +          internals.Environment.isVidaa() && this.subtitleRenderMode === "html" && !this.vidaaEmbeddedTrack &&
 +          !this.selectedAddonSubtitleId && !this.selectedManifestSubtitleTrackId && !this.postPlaySubtitleOutputHidden
 +        ) {
 +          const track = textTracks[this.selectedSubtitleTrackIndex];
-+          if (track?.mode === "showing" && (track.kind === "subtitles" || track.kind === "captions")) {
++          if (track !== this.vidaaNativeFallback && track?.mode === "showing" && (track.kind === "subtitles" || track.kind === "captions")) {
 +            this.vidaaEmbeddedTrack = track;
 +          }
 +        }
@@ -873,10 +1191,18 @@ index 8980b6c..b6fb469 100644
  
        if (avplayAudioTracks.length) {
 diff --git a/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js b/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
-index 6da7629..314e0b9 100644
+index 6da7629..6555b15 100644
 --- a/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
 +++ b/js/ui/screens/player/playerScreenMethods-54-apply-subtitle-entry.js
-@@ -261,6 +261,12 @@ export function createPlayerScreenMethods54() {
+@@ -256,11 +256,19 @@ export function createPlayerScreenMethods54() {
+         this.selectedManifestSubtitleTrackId = null;
+       }
+ 
++      const hidden = Environment.isVidaa() && this.subtitleRenderMode === "html" &&
++        ["captions", "subtitles"].includes(textTracks[targetIndex]?.kind);
+       const appliedByController =
+-        typeof PlayerController.setNativeTextTrack === "function" ? PlayerController.setNativeTextTrack(targetIndex) : false;
++        typeof PlayerController.setNativeTextTrack === "function" ? PlayerController.setNativeTextTrack(targetIndex, { hidden }) : false;
        if (appliedByController) {
          this.selectedAddonSubtitleId = null;
          this.selectedSubtitleTrackIndex = targetIndex;
@@ -939,6 +1265,228 @@ index ee730c0..fdaf930 100644
          try {
            PlayerController.clearHdrDimPaintPending?.();
            PlayerController.stop();
+diff --git a/js/ui/screens/player/playerVideoLifecycleHandlers.js b/js/ui/screens/player/playerVideoLifecycleHandlers.js
+index db5aadb..d297476 100644
+--- a/js/ui/screens/player/playerVideoLifecycleHandlers.js
++++ b/js/ui/screens/player/playerVideoLifecycleHandlers.js
+@@ -249,6 +249,7 @@ export function createPlayerVideoLifecycleHandlers(video, isTizenAvPlayPlayback)
+     this.attemptPendingPlaybackRestore();
+     this.renderWebOsEmbeddedTextSubtitleAtCurrentTime();
+     this.refreshWebOsEmbeddedHtmlSubtitleOverlayIfNeeded();
++    if (this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay();
+     this.renderHtmlSubtitleOverlayAtCurrentTime();
+     this.updateMediaSessionPositionState();
+     requestCoalescedUiTick();
+@@ -346,6 +347,7 @@ export function createPlayerVideoLifecycleHandlers(video, isTizenAvPlayPlayback)
+     this.renderBitmapSubtitleAtCurrentTime({ force: true });
+     // The overlay no longer polls every 120 ms, so a seek must render it here
+     // instead of waiting for the next timeupdate or idle wake-up.
++    if (this.vidaaEmbeddedTrack) this.syncVidaaEmbeddedOverlay();
+     this.renderHtmlSubtitleOverlayAtCurrentTime();
+     this.updateMediaSessionPositionState();
+     this.updateUiTick();
+diff --git a/js/ui/screens/player/vidaaEmbeddedOverlay.js b/js/ui/screens/player/vidaaEmbeddedOverlay.js
+new file mode 100644
+index 0000000..7bb77b5
+--- /dev/null
++++ b/js/ui/screens/player/vidaaEmbeddedOverlay.js
+@@ -0,0 +1,196 @@
++import { openVidaaTimedText } from "../../../data/repository/vidaaTimedText.js";
++import { buildHtmlSubtitleCue } from "../../../core/player/subtitleCueLayout.js";
++import { normalizeSubtitleLanguageKey } from "./playerScreenHelpers-09-format-bytes.js";
++import { formatSubtitleTrackDisplay } from "./playerScreenHelpers-10-format-subtitle-track-display.js";
++
++const isCaption = (t) => t.kind === "captions" || t.kind === "subtitles";
++function language(value) {
++  const key = normalizeSubtitleLanguageKey(value);
++  return /^[a-z]{2,3}(-[a-z0-9]+)*$/i.test(key) && key !== "und" ? key : "";
++}
++function setMode(track, mode) {
++  try {
++    if (track.mode !== mode) track.mode = mode;
++    return track.mode === mode;
++  } catch (_) {
++    return false;
++  }
++}
++function clock(player) {
++  return Math.max(
++    0,
++    player.getPlaybackCurrentSeconds() - Number(player.subtitleDelayMs || 0) / 1000
++  );
++}
++function display(player, cues) {
++  player.htmlSubtitleCues = cues;
++  player.htmlSubtitleSelectedId = "vidaa-embedded";
++  if (cues.length) player.scheduleHtmlSubtitleOverlayRender();
++  else player.renderHtmlSubtitleOverlayCue([]);
++}
++
++// Some firmware only exposes activeCues. Some reuses the same cue object,
++// changing the text or times in place. Never return ownership to the decoder
++// merely because there is a gap between lines.
++function exposedCues(player, session, force) {
++  const track = session.track;
++  let list;
++  try {
++    list = track.cues;
++  } catch (_) {}
++  if (!list?.length) {
++    try {
++      list = track.activeCues;
++    } catch (_) {}
++  }
++  if (!list?.length) {
++    if (session.source === "cues" && session.count) {
++      session.count = 0;
++      display(player, []);
++    }
++    return false;
++  }
++  const first = list[0],
++    last = list[list.length - 1];
++  const signature = (cue) => cue && [cue.startTime, cue.endTime, cue.text].join("|");
++  const key = signature(first) + ";" + signature(last);
++  if ((!force || list.length > 64) && session.count === list.length && session.key === key)
++    return true;
++  const cues = player
++    .getSubtitleCueArray(list)
++    .map((cue) => {
++      const text = cue.text;
++      return typeof text === "string"
++        ? buildHtmlSubtitleCue(cue, null, player.parseSubtitleCueText(text))
++        : null;
++    })
++    .filter(Boolean);
++  if (!cues.length) return false;
++  session.count = list.length;
++  session.key = key;
++  session.source = "cues";
++  display(player, cues);
++  return true;
++}
++
++function nativeFallback(player, session) {
++  if (!session.current()) return;
++  player.clearHtmlSubtitleOverlay();
++  player.vidaaNativeFallback = session.track;
++  if (!setMode(session.track, "showing")) {
++    player.showAspectToast?.("Embedded subtitles unavailable. Choose an add-on subtitle.", 3400);
++  } else {
++    player.showAspectToast?.("Using TV subtitles for this track", 2200);
++  }
++}
++
++async function readFile(player, s) {
++  s.pending = true;
++  const at = clock(player);
++  try {
++    if (!s.reader) {
++      const tracks = player.getSubtitleCueTrackList().filter(isCaption);
++      const target = {
++        ordinal: tracks.indexOf(s.track),
++        count: tracks.length,
++        label: s.track.label,
++        language: language(formatSubtitleTrackDisplay(s.track).languageKey),
++        normalize: language
++      };
++      if (!player.isCurrentSourceAdaptiveManifest()) {
++        s.reader = await openVidaaTimedText(
++          s.url,
++          target,
++          () => s.current() && s.source !== "cues"
++        );
++      }
++    }
++    if (!s.current() || s.source === "cues") return;
++    const windowData = s.reader && (await s.reader(at));
++    if (!s.current() || s.source === "cues") return;
++    if (!windowData) throw new Error("No timed text");
++    const now = clock(player);
++    if (now < at - 1 || now >= windowData.until) return;
++    const cues = windowData.cues
++      .map((cue) => ({ ...cue, text: player.parseSubtitleCueText(cue.text) }))
++      .filter((cue) => cue.text);
++    if (!setMode(s.track, "disabled") && s.track.mode !== "hidden")
++      throw new Error("Native output active");
++    s.source = "file";
++    s.from = at;
++    s.until = windowData.until;
++    s.failed = false;
++    display(player, cues);
++  } catch (_) {
++    if (s.current() && s.source !== "cues") {
++      s.failed = true;
++      s.retryAt = Date.now() + 1000;
++    }
++  } finally {
++    s.pending = false;
++    if (s.failed && !s.source && s.current() && Date.now() - s.started >= 1800) {
++      syncVidaaEmbedded(player);
++    }
++  }
++}
++
++export function syncVidaaEmbedded(player, force = false) {
++  const track = player.vidaaEmbeddedTrack;
++  if (!track) return;
++  const tracks = player.getSubtitleCueTrackList();
++  if (!tracks.includes(track)) {
++    player.clearHtmlSubtitleOverlay();
++    return;
++  }
++  let s = player.vidaaOverlay;
++  if (!s || s.track !== track) {
++    const selection = player.subtitleSelectionToken;
++    const url = player.getTrackProbeUrl();
++    s = {
++      track,
++      url,
++      started: Date.now(),
++      current: () =>
++        player.vidaaOverlay === s &&
++        player.vidaaEmbeddedTrack === track &&
++        player.subtitleSelectionToken === selection &&
++        player.playerRouteActive &&
++        player.getTrackProbeUrl() === url
++    };
++    player.vidaaOverlay = s;
++    // A paused video may not produce another timeupdate after a selection.
++    for (const delay of [380, 1850]) {
++      setTimeout(() => {
++        if (s.current() && !s.source) syncVidaaEmbedded(player);
++      }, delay);
++    }
++  }
++  if (!s.current()) return;
++  for (const other of tracks)
++    if (other !== track && isCaption(other) && other.mode === "showing") setMode(other, "disabled");
++  if (s.source === "file") {
++    if (track.mode === "showing" && !setMode(track, "disabled") && !setMode(track, "hidden"))
++      return nativeFallback(player, s);
++    const now = clock(player);
++    if (s.pending || (now >= s.from - 0.1 && now < s.until - 4)) return;
++    if (now >= s.from - 0.1 && now < s.until && now < s.from + 1) return;
++    if (s.failed && Date.now() < s.retryAt) return;
++    if (s.failed && s.retried) return nativeFallback(player, s);
++    s.retried = !!s.failed;
++    void readFile(player, s);
++    return;
++  }
++  const hidden = setMode(track, "hidden");
++  if (hidden) {
++    try {
++      if (exposedCues(player, s, force)) return;
++    } catch (_) {}
++    if (s.source === "cues") return;
++  } else if (track.mode === "showing" && !setMode(track, "disabled")) {
++    return nativeFallback(player, s);
++  }
++  // Give late tracks time to populate. A failed range read never affects video playback.
++  const elapsed = Date.now() - s.started;
++  if (s.failed && elapsed >= 1800) return nativeFallback(player, s);
++  if (!s.pending && !s.failed && elapsed >= 350) void readFile(player, s);
++}
 diff --git a/js/ui/screens/settings/settingsScreenPlaybackActions-02.js b/js/ui/screens/settings/settingsScreenPlaybackActions-02.js
 index a026ef8..307e406 100644
 --- a/js/ui/screens/settings/settingsScreenPlaybackActions-02.js
